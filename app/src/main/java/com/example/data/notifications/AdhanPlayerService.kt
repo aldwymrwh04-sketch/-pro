@@ -1,0 +1,405 @@
+package com.example.data.notifications
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.example.R
+import java.util.concurrent.Executors
+
+/**
+ * يشغّل الأذان كاملاً في المقدمة عند دخول وقت الصلاة.
+ * صوت الإشعار نفسه يحمل الأذان أيضاً، وهذه الخدمة احتياط إضافي للأجهزة
+ * التي تقصّ صوت الإشعار الطويل.
+ *
+ * كل شغل المشغل بقى على ثريد خلفي: prepare() المتزامن كان بيتنفذ على المين ثريد
+ * فيجمّد واجهة التطبيق كلها (الضغط على "صل الآن" كان بيتعلق).
+ */
+class AdhanPlayerService : Service() {
+
+    @Volatile private var mediaPlayer: MediaPlayer? = null
+    @Volatile private var stopped = false
+    @Volatile private var boosted = false
+    @Volatile private var prayerIndex: Int = -1
+    @Volatile private var trial: Boolean = false
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private val worker = Executors.newSingleThreadExecutor()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // أي استثناء جوه الخدمة بيقتل عملية التطبيق كلها (نافذة "التطبيق بيتوقف")،
+        // فبنمسك كل حاجة هنا ونسجلها بدل ما التطبيق يقفل.
+        return try {
+            handleStart(intent)
+        } catch (t: Throwable) {
+            CrashLog.record(this, "service/adhan", t)
+            try { broadcastFailed(t.javaClass.simpleName) } catch (_: Throwable) {}
+            try { stopSelf() } catch (_: Throwable) {}
+            START_NOT_STICKY
+        }
+    }
+
+    private fun handleStart(intent: Intent?): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopPlayback()
+            return START_NOT_STICKY
+        }
+        stopped = false
+
+        val stopIntent = PendingIntent.getService(
+            this, 0,
+            Intent(this, AdhanPlayerService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        // getLaunchIntentForPackage ممكن ترجع null على لانشرات معينة، وساعتها PendingIntent
+        // كان بيرمي NullPointerException جوه الخدمة وده كان بيقفل التطبيق كله
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+            ?: Intent(this, com.example.MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val contentPi = PendingIntent.getActivity(
+            this, 0, launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val iqama = intent?.getBooleanExtra(EXTRA_IQAMA, false) == true
+        trial = intent?.getBooleanExtra(EXTRA_TRIAL, false) == true
+        prayerIndex = intent?.getIntExtra(EXTRA_PRAYER_INDEX, -1) ?: -1
+
+        // الإشعار على قناة الخدمة المضمونة، والصوت كله من المشغل مش من القناة،
+        // فالخدمة مش مربوطة بقناة الأذان (اللي ممكن تكون اتشالت أو المستخدم قفلها).
+        val notification: Notification = NotificationCompat.Builder(this, fgsChannel())
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(if (iqama) "الإقامة" else "الأذان")
+            .setContentText(if (iqama) "حيّ على الصلاة، حيّ على الفلاح" else "حان الآن وقت الصلاة")
+            .setContentIntent(contentPi)
+            .addAction(0, "إيقاف الأذان", stopIntent)
+            .setSilent(true)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ServiceCompat.startForeground(
+                    this, NOTIF_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            FsDiag.record(this, "service", "اشتغلت (${if (iqama) "إقامة" else "أذان"})")
+            if (iqama) IqamaDiag.record(this, "fg", "ok")
+        } catch (e: Exception) {
+            // الخدمة اتأخرت/اترفضت: لازم الصوت يطلع بأي طريقة، مش نسكت
+            val msg = "${e.javaClass.simpleName}: ${(e.message ?: "").take(120)}"
+            if (iqama) IqamaDiag.record(this, "fg", "فشل startForeground: $msg")
+            FsDiag.record(this, "service", "فشلت: $msg")
+            FsDiag.record(this, "service_err", msg)
+            broadcastFailed(msg)
+            playFallbackSound(iqama)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        // مفيش أي شغل للمشغل على المين ثريد
+        try {
+            worker.execute { prepareAndPlay(iqama) }
+        } catch (e: Exception) {
+            if (iqama) IqamaDiag.record(this, "player", "فشل الطابور: ${e.javaClass.simpleName}")
+            stopPlayback()
+        }
+
+        return START_NOT_STICKY
+    }
+
+
+    /**
+     * قناة إشعار الخدمة: قناة ثابتة، صامتة، ومضمونة الوجود.
+     * السبب: النظام بيرمي Bad notification for startForeground لو الإشعار على قناة
+     * مش موجودة أو مقفولة — وده اللي كان بيسيب الأذان من غير صوت.
+     */
+    internal fun fgsChannel(): String {
+        if (Build.VERSION.SDK_INT < 26) return FGS_CHANNEL
+        val nm = getSystemService(android.app.NotificationManager::class.java)
+        for (id in listOf(FGS_CHANNEL, FGS_CHANNEL + "_b", FGS_CHANNEL + "_c")) {
+            val existing = nm.getNotificationChannel(id)
+            if (existing == null) {
+                nm.createNotificationChannel(
+                    android.app.NotificationChannel(id, "تشغيل الأذان في الخلفية", android.app.NotificationManager.IMPORTANCE_LOW).apply {
+                        description = "إشعار ثابت بيخلي الأذان يشتغل والتطبيق مقفول"
+                        setSound(null, null)
+                        enableVibration(false)
+                    }
+                )
+                return id
+            }
+            if (existing.importance != android.app.NotificationManager.IMPORTANCE_NONE) return id
+        }
+        return FGS_CHANNEL
+    }
+
+    /** لو الخدمة فشلت: إشعار بصوت الأذان — أسوأ حالة يبقى التنبيه مسموع مش ساكت. */
+    private fun playFallbackSound(iqama: Boolean) {
+        try {
+            AdhanNotificationScheduler.ensureChannels(this)
+            val channel = if (iqama) AdhanNotificationScheduler.iqamaSoundChannel(this)
+            else NotificationPrefs.voiceChannelFor(this, prayerIndex)
+            val n = NotificationCompat.Builder(this, channel)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(if (iqama) "الإقامة" else "الأذان")
+                .setContentText("حان الآن وقت الصلاة")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+            androidx.core.app.NotificationManagerCompat.from(this).notify(NOTIF_ID + 1, n)
+            FsDiag.record(this, "fallback", "إشعار بصوت الأذان على $channel")
+        } catch (t: Throwable) {
+            FsDiag.record(this, "fallback", "فشل: ${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun prepareAndPlay(iqama: Boolean) {
+        try {
+            if (stopped) return
+            releasePlayer()
+            // صوت الأذان على ستريم الميديا بمستوى كامل (كان USAGE_ALARM فكان بيطلع واطي)
+            MediaFocus.acquire(this, AudioAttributes.CONTENT_TYPE_MUSIC)
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            val volume = NotificationPrefs.adhanVolume(this)
+            mp.setVolume(volume, volume)
+            if (iqama) {
+                val source = IqamaAudio.selected(this)
+                if (source == null) {
+                    mp.release()
+                    IqamaDiag.record(this, "clip", "مفيش تسجيل إقامة مختار")
+                    stopPlayback()
+                    return
+                }
+                val file = source.file
+                if (file != null) mp.setDataSource(file.absolutePath)
+                else mp.setDataSource(this, requireNotNull(source.uri(this)))
+                IqamaDiag.record(this, "clip", source.label)
+            } else {
+                val selectedVoice = NotificationPrefs.voiceFor(this, prayerIndex)
+                // بنسجّل المؤذن ورقم الصلاة، عشان نقدر نقارن التجربة بالأذان العادي بنفس القيم
+                FsDiag.record(this, "clip", "$selectedVoice idx=$prayerIndex trial=$trial")
+                val custom = NotificationPrefs.customVoice(this, selectedVoice)
+                if (custom != null) {
+                    mp.setDataSource(custom.path)
+                } else {
+                    mp.setDataSource(
+                        this,
+                        android.net.Uri.parse("android.resource://$packageName/${NotificationPrefs.rawForVoice(this, selectedVoice)}")
+                    )
+                }
+            }
+            mp.isLooping = false
+            mp.setOnCompletionListener { stopPlayback() }
+            mp.setOnErrorListener { _, _, _ -> stopPlayback(); true }
+            mp.setOnPreparedListener { p ->
+                if (stopped) {
+                    try { p.release() } catch (_: Exception) {}
+                } else {
+                    try {
+                        acquireWakeLock()
+                        LoudPlayback.attach(this@AdhanPlayerService, p)
+                        boosted = true
+                        p.start()
+                        if (iqama) IqamaDiag.record(this, "player", "playing")
+                        FsDiag.record(this, "player", if (iqama) "الإقامة بتشتغل" else "الأذان بيشتغل")
+                        broadcastPlaying()
+                        SilentDuringPrayer.engage(this)
+                    } catch (e: Exception) {
+                        if (iqama) IqamaDiag.record(this, "player", "فشل التشغيل: ${e.javaClass.simpleName} ${e.message}")
+                        FsDiag.record(this, "player", "فشل التشغيل: ${e.javaClass.simpleName}")
+                        broadcastFailed(e.javaClass.simpleName)
+                        stopPlayback()
+                    }
+                }
+            }
+            mediaPlayer = mp
+            mp.prepareAsync()
+        } catch (e: Exception) {
+            if (iqama) IqamaDiag.record(this, "player", "فشل التشغيل: ${e.javaClass.simpleName} ${e.message}")
+            FsDiag.record(this, "player", "فشل تحضير الصوت: ${e.javaClass.simpleName}")
+            broadcastFailed(e.javaClass.simpleName)
+            stopPlayback()
+        }
+    }
+
+    private fun broadcastPlaying() {
+        try {
+            sendBroadcast(Intent(ACTION_ADHAN_PLAYING).setPackage(packageName))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun broadcastFailed(reason: String) {
+        try {
+            sendBroadcast(
+                Intent(ACTION_ADHAN_FAILED)
+                    .setPackage(packageName)
+                    .putExtra(EXTRA_FAILURE, reason)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releasePlayer() {
+        val mp = mediaPlayer
+        mediaPlayer = null
+        if (mp != null) {
+            try {
+                mp.reset()
+                mp.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** إيقاف فوري: مفيش أي استنى على المين ثريد */
+    private fun stopPlayback() {
+        stopped = true
+        releaseWakeLock()
+        releaseBoost()
+        SilentDuringPrayer.release(this)
+        MediaFocus.abandon(this)
+        // نبلّغ شاشة الأذان إن الأذان خلص عشان تقفل وتسيب الشاشة تنطفي
+        try {
+            sendBroadcast(Intent(ACTION_ADHAN_ENDED).setPackage(packageName))
+        } catch (_: Exception) {
+        }
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        val mp = mediaPlayer
+        mediaPlayer = null
+        if (mp != null) {
+            try {
+                worker.execute {
+                    try {
+                        if (mp.isPlaying) mp.stop()
+                        mp.release()
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+                Thread {
+                    try {
+                        if (mp.isPlaying) mp.stop()
+                        mp.release()
+                    } catch (_: Exception) {
+                    }
+                }.start()
+            }
+        }
+        try {
+            stopSelf()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                wakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "tarteeli:adhan")?.apply {
+                    setReferenceCounted(false)
+                    acquire(5 * 60 * 1000L)
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseWakeLock() {
+        try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Throwable) {}
+        wakeLock = null
+    }
+
+    private fun releaseBoost() {
+        if (!boosted) return
+        boosted = false
+        try { LoudPlayback.detach() } catch (_: Throwable) {}
+    }
+
+    override fun onDestroy() {
+        stopped = true
+        releaseWakeLock()
+        releaseBoost()
+        MediaFocus.abandon(this)
+        val mp = mediaPlayer
+        mediaPlayer = null
+        if (mp != null) {
+            Thread {
+                try {
+                    if (mp.isPlaying) mp.stop()
+                    mp.release()
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
+        try {
+            worker.shutdown()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_STOP = "com.example.action.STOP_ADHAN_PLAYER"
+        const val ACTION_ADHAN_ENDED = "com.example.action.ADHAN_ENDED"
+        const val ACTION_ADHAN_PLAYING = "com.example.action.ADHAN_PLAYING"
+        const val ACTION_ADHAN_FAILED = "com.example.action.ADHAN_FAILED"
+        const val EXTRA_FAILURE = "failure"
+        const val NOTIF_ID = 9001
+        const val FGS_CHANNEL = "tarteeli_fgs_v1"
+        const val EXTRA_IQAMA = "iqama"
+        const val EXTRA_TRIAL = "trial"
+        const val EXTRA_PRAYER_INDEX = "prayer_index"
+
+        fun start(
+            context: Context,
+            prayerIndex: Int = -1,
+            iqama: Boolean = false,
+            trial: Boolean = false
+        ): Boolean {
+            return try {
+                val intent = Intent(context, AdhanPlayerService::class.java)
+                    .putExtra(EXTRA_IQAMA, iqama)
+                    .putExtra(EXTRA_PRAYER_INDEX, prayerIndex)
+                    .putExtra(EXTRA_TRIAL, trial)
+                if (Build.VERSION.SDK_INT >= 26) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (t: Throwable) {
+                // النظام ممكن يرفض تشغيل خدمة في المقدمة من الخلفية (مثلاً لما التنبيه جاي من منبّه
+                // غير دقيق). قبل كده كنا بنرمي الاستثناء في السكوت فالسبب كان بيضيع.
+                try {
+                    FsDiag.record(context, "service", "فشل تشغيل الخدمة: ${t.javaClass.simpleName}: ${t.message?.take(80)}")
+                    CrashLog.note(context, "service/start", "${t.javaClass.simpleName}: ${t.message?.take(120)}")
+                } catch (_: Throwable) {
+                }
+                false
+            }
+        }
+    }
+}
