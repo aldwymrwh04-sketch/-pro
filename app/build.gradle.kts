@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.tarteeli.quran"
     minSdk = 24
     targetSdk = 37
-    versionCode = 297
-    versionName = "2.7"
+    versionCode = 298
+    versionName = "2.8"
 
     buildConfigField("boolean", "PUBLIC_BUILD", "false")
     buildConfigField("boolean", "ASSISTANT_ENABLED", "false")
